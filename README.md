@@ -36,7 +36,7 @@ Then open a **new** terminal and check that `uv --version` works.
 
 ### 2. Get the code
 
-    git clone <repository-url> torn-widget
+    git clone https://github.com/ravensorrow/torn-widget.git
     cd torn-widget
 
 To update later, run `git pull` in that folder.
