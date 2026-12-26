@@ -34,6 +34,9 @@ On Arch or Omarchy, use `sudo pacman -S uv` instead.
 
 Then open a **new** terminal and check that `uv --version` works.
 
+If Windows says `uv` is not recognized, close every Windows Terminal window and open it again. A new
+tab or PowerShell session isn't enough, because it keeps the old PATH.
+
 ### 2. Get the code
 
     git clone https://github.com/ravensorrow/torn-widget.git
