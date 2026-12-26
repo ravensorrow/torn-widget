@@ -1,0 +1,639 @@
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["pyside6-essentials>=6.7", "keyring>=25"]
+# ///
+"""Torn status widget: a small always-on-top card showing your current state in Torn.
+
+Run with:  uv run torn_widget.py          (--demo shows sample data, no key needed)
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import keyring
+from PySide6.QtCore import QObject, QSettings, QStandardPaths, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QAction, QDesktopServices
+from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
+from PySide6.QtWidgets import (
+    QApplication, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMenu,
+    QProgressBar, QPushButton, QToolButton, QVBoxLayout, QWidget,
+)
+
+APP = "torn-widget"
+API_URL = "https://api.torn.com/v2/user"
+SELECTIONS = "basic,bars,cooldowns,money,travel"
+NEW_KEY_URL = (
+    "https://www.torn.com/preferences.php#tab=api?step=addNewKey"
+    f"&title=Desktop%20widget&user={SELECTIONS}"
+)
+POLL_SECONDS = 30
+MIN_REFRESH_SECONDS = 5
+
+# Torn error codes that retrying can't fix. Repeating a bad key can get an IP banned.
+KEY_ERRORS = {
+    1: "No API key was sent.",
+    2: "Torn doesn't recognise that key.",
+    10: "Key owner is in federal jail.",
+    13: "Key disabled: owner has been inactive.",
+    16: "Key needs Limited access, or a custom key.",
+    18: "This key is paused in Torn's settings.",
+}
+BACKOFF_SECONDS = {5: 60, 8: 900, 9: 300}
+
+
+# ---------------------------------------------------------------- data model
+
+@dataclass
+class Bar:
+    current: int
+    maximum: int
+    full_at: float | None
+
+
+@dataclass
+class Status:
+    name: str
+    level: int
+    state: str
+    where: str
+    detail: str
+    until: float | None
+    wallet: int
+    bars: dict[str, Bar]
+    chain_current: int
+    chain_max: int
+    chain_modifier: float
+    chain_breaks_at: float | None
+    chain_cooldown_until: float | None
+    cooldowns: dict[str, float | None] = field(default_factory=dict)
+
+
+def deadline(value: int | None, now: float) -> float | None:
+    """Turn seconds-remaining or a unix timestamp into a timestamp; None if passed."""
+    if not value or value < 0:
+        return None
+    at = value if value > 1_000_000_000 else now + value
+    return at if at > now else None
+
+
+def parse_status(data: dict, now: float) -> Status:
+    profile, bars, travel = data["profile"], data["bars"], data["travel"]
+    status = profile["status"]
+    chain = bars.get("chain") or {}
+    state = status["state"]
+
+    where, until = status["description"], deadline(status.get("until"), now)
+    if state == "Okay":
+        where = "In Torn City"
+    elif state in ("Hospital", "Jail") and where.lower().startswith("in "):
+        # "In hospital for 12 mins" goes stale; the live countdown replaces the time.
+        where = re.sub(r"\s+for\s+\d.*$", "", where)
+    elif state == "Traveling":
+        until = deadline(travel.get("arrival_at"), now) or deadline(travel["time_left"], now)
+
+    return Status(
+        name=profile["name"],
+        level=profile["level"],
+        state=state,
+        where=where,
+        detail=re.sub(r"<[^>]*>", "", status.get("details") or ""),
+        until=until,
+        wallet=data["money"]["wallet"],
+        bars={
+            k: Bar(bars[k]["current"], bars[k]["maximum"], deadline(bars[k]["full_time"], now))
+            for k in ("energy", "nerve", "happy", "life")
+        },
+        chain_current=chain.get("current", 0),
+        chain_max=chain.get("max", 0),
+        chain_modifier=chain.get("modifier", 1),
+        chain_breaks_at=deadline(chain.get("timeout"), now),
+        chain_cooldown_until=deadline(chain.get("cooldown"), now),
+        cooldowns={k: deadline(data["cooldowns"][k], now) for k in ("drug", "medical", "booster")},
+    )
+
+
+def countdown(at: float | None, now: float) -> str:
+    """'' once passed, else 4:05, 1:02:03 or 2d 3h."""
+    left = int(at - now) if at else 0
+    if left <= 0:
+        return ""
+    if left >= 86400:
+        return f"{left // 86400}d {left % 86400 // 3600}h"
+    h, m, s = left // 3600, left % 3600 // 60, left % 60
+    return f"{h}:{m:02}:{s:02}" if h else f"{m}:{s:02}"
+
+
+def chain_text(s: Status, now: float) -> tuple[str, str]:
+    """(text, tone) where tone is one of idle, ok, warn."""
+    if cd := countdown(s.chain_cooldown_until, now):
+        return f"Cooldown {cd}", "idle"
+    left = countdown(s.chain_breaks_at, now)
+    if not s.chain_current or not left:
+        return "No active chain", "idle"
+    text = f"{s.chain_current:,}/{s.chain_max:,}  ×{s.chain_modifier:g}  {left}"
+    return text, "warn" if s.chain_breaks_at - now < 60 else "ok"
+
+
+# --------------------------------------------------------------- key storage
+
+class KeyStore:
+    """OS credential store, falling back to an owner-only file if there isn't one."""
+
+    def __init__(self) -> None:
+        base = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.GenericConfigLocation)
+        self.file = Path(base) / APP / "api-key"
+
+    def load(self) -> str | None:
+        try:
+            if key := keyring.get_password(APP, "api-key"):
+                return key
+        except Exception:  # backends raise their own unrelated exception types
+            pass
+        try:
+            return self.file.read_text().strip() or None
+        except OSError:
+            return None
+
+    def save(self, key: str) -> str:
+        """Store the key and return a description of where it went."""
+        try:
+            keyring.set_password(APP, "api-key", key)
+            self.file.unlink(missing_ok=True)
+            return "your system's credential store"
+        except Exception:
+            self.file.parent.mkdir(parents=True, exist_ok=True)
+            self.file.unlink(missing_ok=True)
+            fd = os.open(self.file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w") as f:
+                f.write(key)
+            return f"{self.file} (no credential store found)"
+
+    def clear(self) -> None:
+        try:
+            keyring.delete_password(APP, "api-key")
+        except Exception:
+            pass
+        self.file.unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------- API client
+
+class TornClient(QObject):
+    ok = Signal(dict)
+    failed = Signal(int, str)  # Torn error code (0 for network trouble), message
+
+    def __init__(self, url: str = API_URL, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self.url = url
+        self.net = QNetworkAccessManager(self)
+        self.reply: QNetworkReply | None = None
+
+    def fetch(self, key: str) -> None:
+        self.cancel()
+        # A changing timestamp skips Torn's 29s response cache so countdowns are accurate.
+        req = QNetworkRequest(QUrl(f"{self.url}?selections={SELECTIONS}&timestamp={int(time.time())}"))
+        req.setRawHeader(b"Authorization", f"ApiKey {key}".encode())
+        req.setHeader(QNetworkRequest.KnownHeaders.UserAgentHeader, f"{APP}/1.0")
+        # Never forward the key to wherever a redirect points.
+        req.setAttribute(QNetworkRequest.Attribute.RedirectPolicyAttribute,
+                         QNetworkRequest.RedirectPolicy.ManualRedirectPolicy)
+        req.setTransferTimeout(15000)
+        reply = self.reply = self.net.get(req)
+        reply.finished.connect(lambda: self._done(reply))
+
+    def cancel(self) -> None:
+        if self.reply:
+            reply, self.reply = self.reply, None
+            reply.abort()
+
+    def _done(self, reply: QNetworkReply) -> None:
+        reply.deleteLater()
+        if reply is not self.reply:
+            return  # cancelled or superseded
+        self.reply = None
+        try:
+            data = json.loads(reply.readAll().data())
+        except ValueError:
+            data = None
+        if isinstance(data, dict) and isinstance(data.get("error"), dict):
+            err = data["error"]
+            code = err.get("code", 0)
+            self.failed.emit(code, KEY_ERRORS.get(code) or str(err.get("error", "Torn API error")))
+        elif reply.error() != QNetworkReply.NetworkError.NoError:
+            self.failed.emit(0, "Can't reach Torn")
+        elif not isinstance(data, dict):
+            self.failed.emit(0, "Unexpected reply from Torn")
+        else:
+            self.ok.emit(data)
+
+
+# ------------------------------------------------------------------------ UI
+
+COLORS = {"energy": "#7cc152", "nerve": "#e0704f", "happy": "#e3c04b", "life": "#5b9be0"}
+STATE_COLORS = {"Okay": "#7cc152", "Hospital": "#ef6a5a", "Jail": "#e39a4b", "Federal": "#ef6a5a",
+                "Traveling": "#5b9be0", "Abroad": "#5b9be0"}
+TONES = {"idle": "#8b919c", "ok": "#e8eaed", "warn": "#ef6a5a", "ready": "#7cc152"}
+
+STYLE = """
+#card { background: #1b1d22; border: 1px solid #33363e; border-radius: 12px; }
+QLabel { color: #e8eaed; font-size: 12px; }
+QLabel#name { font-size: 15px; font-weight: 600; }
+QLabel#cash { font-size: 20px; font-weight: 600; }
+QLabel[dim="true"] { color: #8b919c; }
+QFrame#line { background: #2b2e35; max-height: 1px; min-height: 1px; border: none; }
+QToolButton { color: #8b919c; background: transparent; border: none; font-size: 15px;
+              min-width: 22px; min-height: 22px; border-radius: 5px; }
+QToolButton:hover, QToolButton:focus { color: #e8eaed; background: #2b2e35; }
+QToolButton::menu-indicator { image: none; }
+QLineEdit { color: #e8eaed; background: #121317; border: 1px solid #3b3f48; border-radius: 6px;
+            padding: 7px; font-size: 13px; }
+QLineEdit:focus { border-color: #7cc152; }
+QPushButton { color: #e8eaed; background: #2b2e35; border: 1px solid #3b3f48; border-radius: 6px;
+              padding: 7px 10px; font-size: 12px; }
+QPushButton:hover, QPushButton:focus { border-color: #8b919c; }
+QPushButton#primary { color: #10130d; background: #7cc152; border-color: #7cc152; font-weight: 600; }
+QPushButton:disabled { color: #8b919c; background: #2b2e35; border-color: #3b3f48; }
+QMenu { color: #e8eaed; background: #23262c; border: 1px solid #3b3f48; padding: 4px; }
+QMenu::item { padding: 6px 18px; border-radius: 4px; }
+QMenu::item:selected { background: #363a43; }
+"""
+
+
+def label(text: str = "", name: str = "", dim: bool = False) -> QLabel:
+    w = QLabel(text)
+    w.setTextFormat(Qt.TextFormat.PlainText)  # API text is never rendered as HTML
+    w.setObjectName(name)
+    w.setProperty("dim", dim)
+    return w
+
+
+def line() -> QFrame:
+    w = QFrame()
+    w.setObjectName("line")
+    return w
+
+
+def set_color(w: QLabel, color: str) -> None:
+    css = f"color: {color};"
+    if w.styleSheet() != css:
+        w.setStyleSheet(css)
+
+
+class SetupPage(QWidget):
+    submitted = Signal(str)
+
+    def __init__(self) -> None:
+        super().__init__()
+        box = QVBoxLayout(self)
+        box.setContentsMargins(0, 4, 0, 0)
+        box.setSpacing(10)
+        intro = label("Paste your Torn API key. It's stored on this computer and only sent to Torn.")
+        intro.setWordWrap(True)
+        self.input = QLineEdit(placeholderText="16-character API key")
+        self.input.setAccessibleName("Torn API key")
+        self.input.setEchoMode(QLineEdit.EchoMode.Password)
+        self.message = label()
+        self.message.setWordWrap(True)
+        set_color(self.message, TONES["warn"])
+        self.message.hide()
+        create = QPushButton("Create a key")
+        create.setToolTip("Opens Torn with only the permissions this widget needs")
+        create.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(NEW_KEY_URL)))
+        self.save = QPushButton("Connect")
+        self.save.setObjectName("primary")
+        self.save.clicked.connect(self._submit)
+        self.input.returnPressed.connect(self._submit)
+        row = QHBoxLayout()
+        row.addWidget(create)
+        row.addWidget(self.save)
+        for w in (intro, self.input, self.message):
+            box.addWidget(w)
+        box.addLayout(row)
+
+    def _submit(self) -> None:
+        key = self.input.text().strip()
+        if not self.save.isEnabled():
+            return
+        if not re.fullmatch(r"[A-Za-z0-9]{16}", key):
+            self.show_error("A Torn key is 16 letters and numbers.")
+            return
+        self.message.hide()
+        self.set_busy(True)
+        self.submitted.emit(key)
+
+    def set_busy(self, busy: bool) -> None:
+        self.save.setEnabled(not busy)
+        self.save.setText("Checking…" if busy else "Connect")
+
+    def show_error(self, text: str) -> None:
+        self.set_busy(False)
+        self.message.setText(text)
+        self.message.show()
+
+
+class StatusPage(QWidget):
+    def __init__(self) -> None:
+        super().__init__()
+        box = QVBoxLayout(self)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(9)
+
+        self.where, self.until = label(), label()
+        self.where.setWordWrap(True)
+        top = QHBoxLayout()
+        top.addWidget(self.where, 1)
+        top.addWidget(self.until, 0, Qt.AlignmentFlag.AlignTop)
+        self.detail = label(dim=True)
+        self.detail.setWordWrap(True)
+        self.cash = label(name="cash")
+        self.cash.setToolTip("Cash on hand")
+        box.addLayout(top)
+        box.addWidget(self.detail)
+        box.addWidget(self.cash)
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(3)
+        grid.setColumnStretch(1, 1)
+        self.bars: dict[str, tuple[QLabel, QLabel, QProgressBar]] = {}
+        for i, (key, color) in enumerate(COLORS.items()):
+            value, full, bar = label(), label(dim=True), QProgressBar()
+            bar.setTextVisible(False)
+            bar.setFixedHeight(5)
+            bar.setAccessibleName(key.title())
+            bar.setStyleSheet(
+                "QProgressBar { background: #2b2e35; border: none; border-radius: 2px; }"
+                f"QProgressBar::chunk {{ background: {color}; border-radius: 2px; }}")
+            grid.addWidget(label(key.title()), i * 2, 0)
+            grid.addWidget(full, i * 2, 1, Qt.AlignmentFlag.AlignRight)
+            grid.addWidget(value, i * 2, 2, Qt.AlignmentFlag.AlignRight)
+            grid.addWidget(bar, i * 2 + 1, 0, 1, 3)
+            self.bars[key] = (value, full, bar)
+        box.addLayout(grid)
+        box.addWidget(line())
+
+        rows = QGridLayout()
+        rows.setVerticalSpacing(5)
+        rows.setColumnStretch(1, 1)
+        self.rows: dict[str, QLabel] = {}
+        for i, (key, title) in enumerate((("chain", "Chain"), ("drug", "Drug cooldown"),
+                                          ("medical", "Medical cooldown"),
+                                          ("booster", "Booster cooldown"))):
+            value = self.rows[key] = label()
+            rows.addWidget(label(title, dim=True), i, 0)
+            rows.addWidget(value, i, 1, Qt.AlignmentFlag.AlignRight)
+        box.addLayout(rows)
+
+    def render(self, s: Status, now: float) -> None:
+        self.where.setText(s.where)
+        set_color(self.where, STATE_COLORS.get(s.state, TONES["ok"]))
+        self.until.setText(countdown(s.until, now))
+        self.detail.setText(s.detail)
+        self.detail.setVisible(bool(s.detail))
+        self.cash.setText(f"${s.wallet:,}")
+        for key, (value, full, bar) in self.bars.items():
+            b = s.bars[key]
+            value.setText(f"{b.current:,}/{b.maximum:,}")
+            left = "" if b.current >= b.maximum else countdown(b.full_at, now)
+            full.setText(f"full in {left}" if left else "")
+            bar.setRange(0, max(b.maximum, 1))
+            bar.setValue(min(b.current, bar.maximum()))  # happy can go over its maximum
+        text, tone = chain_text(s, now)
+        self.rows["chain"].setText(text)
+        set_color(self.rows["chain"], TONES[tone])
+        for key, at in s.cooldowns.items():
+            left = countdown(at, now)
+            self.rows[key].setText(left or "Ready")
+            set_color(self.rows[key], TONES["ok" if left else "ready"])
+
+
+class Widget(QWidget):
+    def __init__(self, store: KeyStore, client: TornClient, settings: QSettings,
+                 demo: bool = False) -> None:
+        super().__init__()
+        self.store, self.client, self.settings, self.demo = store, client, settings, demo
+        self.key: str | None = None
+        self.pending_key: str | None = None
+        self.status: Status | None = None
+        self.updated_at = 0.0
+        self.last_fetch = 0.0
+        self.next_fetch: float | None = None  # None: polling is off
+
+        self.setWindowTitle("Torn status")
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        on_top = settings.value("on_top", True, bool)
+        self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint)
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, on_top)
+        self.setStyleSheet(STYLE)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSizeConstraint(QVBoxLayout.SizeConstraint.SetFixedSize)
+        card = QFrame()
+        card.setObjectName("card")
+        card.setFixedWidth(290)
+        outer.addWidget(card)
+        box = QVBoxLayout(card)
+        box.setContentsMargins(14, 10, 14, 12)
+        box.setSpacing(8)
+
+        self.title = label("Torn status", "name")
+        self.refresh_btn = QToolButton(text="↻", toolTip="Refresh now")
+        self.refresh_btn.setAccessibleName("Refresh now")
+        self.refresh_btn.clicked.connect(self.refresh_now)
+        menu_btn = QToolButton(text="⋯", toolTip="Menu")
+        menu_btn.setAccessibleName("Menu")
+        menu_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.menu = self._build_menu(on_top)
+        menu_btn.setMenu(self.menu)
+        head = QHBoxLayout()
+        head.setSpacing(2)
+        head.addWidget(self.title, 1)
+        head.addWidget(self.refresh_btn)
+        head.addWidget(menu_btn)
+        box.addLayout(head)
+
+        self.setup, self.page = SetupPage(), StatusPage()
+        self.setup.submitted.connect(self._try_key)
+        self.footer = label(dim=True)
+        self.footer.setWordWrap(True)
+        for w in (self.setup, self.page, self.footer):
+            box.addWidget(w)
+
+        client.ok.connect(self._on_data)
+        client.failed.connect(self._on_error)
+        self.timer = QTimer(self, interval=1000)
+        self.timer.timeout.connect(self._tick)
+
+        if (pos := settings.value("pos")) and any(
+                s.availableGeometry().contains(pos) for s in QApplication.screens()):
+            self.move(pos)
+
+    def start(self) -> None:
+        if self.demo:
+            self._on_data(demo_payload())
+        elif key := self.store.load():
+            self.key = key
+            self._show_setup(False)
+            self.page.hide()
+            self.footer.setText("Loading…")
+            self._fetch()
+        else:
+            self._show_setup(True)
+        self.timer.start()
+
+    # -- actions
+
+    def _build_menu(self, on_top: bool) -> QMenu:
+        menu = QMenu(self)
+        menu.addAction("Open Torn", lambda: QDesktopServices.openUrl(QUrl("https://www.torn.com/")))
+        pin = QAction("Keep on top", menu, checkable=True, checked=on_top)
+        pin.toggled.connect(self._set_on_top)
+        menu.addAction(pin)
+        menu.addSeparator()
+        menu.addAction("Change API key…", lambda: self._show_setup(True))
+        menu.addAction("Forget API key", self._forget)
+        menu.addSeparator()
+        menu.addAction("Quit", self.close)
+        return menu
+
+    def _set_on_top(self, on: bool) -> None:
+        self.settings.setValue("on_top", on)
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, on)
+        self.show()  # changing flags hides the window
+
+    def _forget(self) -> None:
+        self.client.cancel()
+        self.store.clear()
+        self.key = self.pending_key = self.status = self.next_fetch = None
+        self.title.setText("Torn status")
+        self._show_setup(True)
+
+    def _show_setup(self, on: bool) -> None:
+        self.setup.setVisible(on)
+        self.page.setVisible(not on and self.status is not None)
+        self.footer.setVisible(not on)
+        self.refresh_btn.setVisible(not on)
+        if on:
+            self.client.cancel()
+            self.pending_key = self.next_fetch = None
+            self.setup.set_busy(False)
+            self.setup.message.hide()
+            self.setup.input.clear()
+            self.setup.input.setFocus()
+        else:
+            self.setFocus()  # so no button starts out highlighted
+
+    def _try_key(self, key: str) -> None:
+        self.pending_key = key
+        self.client.fetch(key)
+
+    def _fetch(self) -> None:
+        self.last_fetch = time.time()
+        self.next_fetch = self.last_fetch + POLL_SECONDS
+        self.client.fetch(self.key)
+
+    def refresh_now(self) -> None:
+        # next_fetch further out than one poll means Torn asked us to back off.
+        now = time.time()
+        backing_off = self.next_fetch and self.next_fetch > now + POLL_SECONDS
+        if self.key and not backing_off and now - self.last_fetch >= MIN_REFRESH_SECONDS:
+            self._fetch()
+
+    # -- results
+
+    def _on_data(self, data: dict) -> None:
+        now = time.time()
+        try:
+            status = parse_status(data, now)
+        except (KeyError, TypeError, AttributeError):
+            self._on_error(0, "Unexpected reply from Torn")
+            return
+        if self.pending_key:
+            self.key, self.pending_key = self.pending_key, None
+            self.footer.setToolTip(f"Key saved in {self.store.save(self.key)}")
+            self.next_fetch = now + POLL_SECONDS
+            self.setup.input.clear()
+        self.status, self.updated_at = status, now
+        self._show_setup(False)
+        self.title.setText(f"{status.name} [{status.level}]")
+        set_color(self.footer, TONES["idle"])
+        self._tick()
+
+    def _on_error(self, code: int, message: str) -> None:
+        if self.pending_key:
+            self.pending_key = None
+            self.setup.show_error(message)
+        elif code in KEY_ERRORS:
+            self._show_setup(True)  # also stops polling
+            self.setup.show_error(message)
+        else:
+            wait = BACKOFF_SECONDS.get(code, POLL_SECONDS)
+            self.next_fetch = time.time() + wait
+            set_color(self.footer, TONES["warn"])
+            old = f", showing data from {time.strftime('%H:%M:%S', time.localtime(self.updated_at))}"
+            self.footer.setText(f"{message}{old if self.status else ''}. Will retry.")
+
+    def _tick(self) -> None:
+        now = time.time()
+        if self.status and self.page.isVisibleTo(self):
+            self.page.render(self.status, now)
+            if self.footer.styleSheet() != f"color: {TONES['warn']};":
+                self.footer.setText("Sample data" if self.demo else
+                                    f"Updated {max(0, int(now - self.updated_at))}s ago")
+        if self.next_fetch and now >= self.next_fetch and self.key:
+            self._fetch()
+
+    # -- window behaviour
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.windowHandle().startSystemMove()
+
+    def contextMenuEvent(self, event) -> None:
+        self.menu.popup(event.globalPos())
+
+    def closeEvent(self, event) -> None:
+        self.settings.setValue("pos", self.pos())
+        super().closeEvent(event)
+
+
+def demo_payload() -> dict:
+    now = int(time.time())
+
+    def bar(cur, top, full):
+        return {"current": cur, "maximum": top, "increment": 5, "interval": 600,
+                "tick_time": 120, "full_time": full}
+    return {
+        "profile": {"id": 1, "name": "Duke", "level": 42, "status": {
+            "description": "Traveling to Japan", "details": None, "state": "Traveling",
+            "color": "blue", "until": None}},
+        "bars": {"energy": bar(85, 150, 7800), "nerve": bar(31, 60, 8700),
+                 "happy": bar(4820, 4525, 0), "life": bar(1840, 2300, 5400),
+                 "chain": {"id": 1, "current": 137, "max": 250, "timeout": 214, "modifier": 1.5,
+                           "cooldown": 0, "start": now - 3000, "end": now + 214}},
+        "cooldowns": {"drug": 15342, "medical": 0, "booster": 93000},
+        "money": {"wallet": 1284650},
+        "travel": {"destination": "Japan", "method": "Airstrip", "departed_at": now - 3000,
+                   "arrival_at": now + 6420, "time_left": 6420},
+    }
+
+
+def main() -> int:
+    app = QApplication(sys.argv)
+    app.setApplicationName(APP)
+    app.setDesktopFileName(APP)  # becomes the window class on Linux
+    widget = Widget(KeyStore(), TornClient(), QSettings(APP, APP), demo="--demo" in sys.argv)
+    widget.start()
+    widget.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
