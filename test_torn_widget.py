@@ -5,7 +5,9 @@
 """Run with:  uv run test_torn_widget.py      (uses a local fake Torn server, never the real one)"""
 import json
 import os
+import signal
 import stat
+import subprocess
 import sys
 import threading
 import time
@@ -227,6 +229,20 @@ def test_file_fallback_is_private(monkeypatch, tmp_path):
         assert stat.S_IMODE(store.file.stat().st_mode) == 0o600
     store.clear()
     assert store.load() is None
+
+
+@pytest.mark.skipif(os.name != "posix", reason="needs POSIX signals")
+def test_ctrl_c_quits(tmp_path):
+    p = subprocess.Popen([sys.executable, tw.__file__, "--demo"], stderr=subprocess.PIPE, text=True,
+                         env={**os.environ, "XDG_CONFIG_HOME": str(tmp_path)})
+    try:
+        time.sleep(2)
+        assert p.poll() is None
+        p.send_signal(signal.SIGINT)
+        _, err = p.communicate(timeout=5)
+    finally:
+        p.kill()
+    assert p.returncode == 0 and "Traceback" not in err
 
 
 if __name__ == "__main__":

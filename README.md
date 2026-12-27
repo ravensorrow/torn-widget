@@ -70,6 +70,7 @@ connecting to see which. It is only ever sent to `api.torn.com`.
 ## Using it
 
 Drag it anywhere. The ⋯ menu (or right-click) has Keep on top, Change/Forget API key, and Quit.
+Ctrl+C in the terminal that started it also quits.
 On Wayland, the compositor controls "keep on top" and window position, so use its own pin or rule.
 
 ## Test

@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import signal
 import sys
 import time
 from dataclasses import dataclass, field
@@ -630,6 +631,8 @@ def main() -> int:
     app.setApplicationName(APP)
     app.setDesktopFileName(APP)  # becomes the window class on Linux
     widget = Widget(KeyStore(), TornClient(), QSettings(APP, APP), demo="--demo" in sys.argv)
+    # Qt's loop hides Ctrl+C; Python sees it when the one-second timer next fires.
+    signal.signal(signal.SIGINT, lambda *_: widget.close())
     widget.start()
     widget.show()
     return app.exec()
