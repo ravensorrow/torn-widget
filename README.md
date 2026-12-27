@@ -1,7 +1,8 @@
 # Torn status widget
 
 A small desktop card for Windows, macOS and Linux showing your Torn location/status, cash on hand,
-energy, nerve, happy, life, chain, and drug/medical/booster cooldowns. It updates every 30 seconds,
+energy, nerve, happy, life, chain, drug/medical/booster cooldowns, virus programming, city bank
+investment, and your organized crime with any open roles and missing tools. It updates every 30 seconds,
 and countdowns tick live in between.
 
 ## Install
@@ -61,7 +62,8 @@ If Linux reports that the Qt platform plugin "xcb" could not be loaded, install 
 ## API key
 
 **Create a key** opens Torn with only the needed permissions selected: `basic`, `bars`, `cooldowns`,
-`money`, `travel`. An existing Limited or Full access key works too, but can read far more.
+`money`, `travel`, `virus`, `organizedcrime`, and Torn `items` (for tool names). A key made without the
+last three still works, but the virus and organized crime rows say "Needs a new key". An existing Limited or Full access key works too, but can read far more.
 
 The key is kept in Windows Credential Manager, macOS Keychain or the Linux Secret Service. If none
 is available it goes in an owner-only file in your config folder; hover over the footer right after

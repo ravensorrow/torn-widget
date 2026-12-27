@@ -29,9 +29,10 @@ from PySide6.QtWidgets import (
 APP = "torn-widget"
 API_URL = "https://api.torn.com/v2/user"
 SELECTIONS = "basic,bars,cooldowns,money,travel"
+EXTRA_SELECTIONS = "virus,organizedcrime"  # left out if the key doesn't allow them
 NEW_KEY_URL = (
     "https://www.torn.com/preferences.php#tab=api?step=addNewKey"
-    f"&title=Desktop%20widget&user={SELECTIONS}"
+    f"&title=Desktop%20widget&user={SELECTIONS},{EXTRA_SELECTIONS}&torn=items"
 )
 POLL_SECONDS = 30
 MIN_REFRESH_SECONDS = 5
@@ -58,6 +59,19 @@ class Bar:
 
 
 @dataclass
+class Crime:
+    """The organized crime you're in. Lists are only filled while it can still be fixed."""
+    name: str
+    difficulty: int
+    status: str
+    ready_at: float | None
+    filled: int
+    slots: int
+    open_roles: list[str]
+    missing_tools: list[tuple[str, int]]  # (who, item id)
+
+
+@dataclass
 class Status:
     name: str
     level: int
@@ -73,6 +87,14 @@ class Status:
     chain_breaks_at: float | None
     chain_cooldown_until: float | None
     cooldowns: dict[str, float | None] = field(default_factory=dict)
+    bank_amount: int | None = None
+    bank_profit: int = 0
+    bank_until: float | None = None
+    has_extras: bool = False  # False: the key can't read virus and organized crime
+    virus_name: str = ""
+    virus_until: float | None = None
+    crime: Crime | None = None
+    crime_note: str = "Not in a crime"
 
 
 def deadline(value: int | None, now: float) -> float | None:
@@ -83,11 +105,34 @@ def deadline(value: int | None, now: float) -> float | None:
     return at if at > now else None
 
 
+def parse_crime(oc: dict, my_id: int, now: float) -> Crime:
+    open_roles, missing_tools = [], []
+    if oc["status"] in ("Recruiting", "Planning"):
+        for slot in oc["slots"]:
+            user, item = slot["user"], slot["item_requirement"]
+            role, tag = slot["position"], slot["position_info"]["label"]
+            role = tag if role in tag else f"{role} {tag}".strip()
+            if not user:
+                open_roles.append(role)
+            elif item and not item["is_available"]:
+                who = "You" if user["id"] == my_id else user["name"]
+                missing_tools.append((who, item["id"]))
+    return Crime(
+        name=oc["name"], difficulty=oc["difficulty"], status=oc["status"],
+        ready_at=deadline(oc["ready_at"], now),
+        filled=sum(1 for slot in oc["slots"] if slot["user"]), slots=len(oc["slots"]),
+        open_roles=open_roles, missing_tools=missing_tools,
+    )
+
+
 def parse_status(data: dict, now: float) -> Status:
     profile, bars, travel = data["profile"], data["bars"], data["travel"]
     status = profile["status"]
     chain = bars.get("chain") or {}
     state = status["state"]
+    bank = data["money"].get("city_bank") or {}
+    virus = data.get("virus") or {}
+    oc = data.get("organizedCrime") or {}
 
     where, until = status["description"], deadline(status.get("until"), now)
     if state == "Okay":
@@ -116,6 +161,15 @@ def parse_status(data: dict, now: float) -> Status:
         chain_breaks_at=deadline(chain.get("timeout"), now),
         chain_cooldown_until=deadline(chain.get("cooldown"), now),
         cooldowns={k: deadline(data["cooldowns"][k], now) for k in ("drug", "medical", "booster")},
+        bank_amount=bank.get("amount"),
+        bank_profit=bank.get("profit", 0),
+        bank_until=deadline(bank.get("until"), now),
+        has_extras="virus" in data and "organizedCrime" in data,
+        virus_name=virus["item"]["name"] if virus else "",
+        virus_until=deadline(virus.get("until"), now),
+        # Factions still on the old crime system get an error object here instead.
+        crime=parse_crime(oc, profile["id"], now) if "slots" in oc else None,
+        crime_note="Faction isn't on OC 2.0" if oc.get("code") == 27 else "Not in a crime",
     )
 
 
@@ -139,6 +193,51 @@ def chain_text(s: Status, now: float) -> tuple[str, str]:
         return "No active chain", "idle"
     text = f"{s.chain_current:,}/{s.chain_max:,}  ×{s.chain_modifier:g}  {left}"
     return text, "warn" if s.chain_breaks_at - now < 60 else "ok"
+
+
+def short_money(n: int) -> str:
+    for size, unit in ((10**12, "t"), (10**9, "b"), (10**6, "m"), (10**3, "k")):
+        if n >= size:
+            return f"${int(n / size * 100) / 100:g}{unit}"
+    return f"${n}"
+
+
+def bank_text(s: Status, now: float) -> tuple[str, str]:
+    if not s.bank_amount:
+        return "No investment", "idle"
+    left = countdown(s.bank_until, now)
+    return f"{short_money(s.bank_amount)}  {left or 'Ready'}", "ok" if left else "ready"
+
+
+def virus_text(s: Status, now: float) -> tuple[str, str]:
+    if not s.has_extras:
+        return "Needs a new key", "idle"
+    left = countdown(s.virus_until, now)
+    return left or "Ready", "ok" if left else "ready"
+
+
+def crime_text(s: Status, now: float) -> tuple[str, str]:
+    if not s.has_extras:
+        return "Needs a new key", "idle"
+    c = s.crime
+    if not c:
+        return s.crime_note, "idle"
+    if c.status not in ("Recruiting", "Planning"):
+        return c.status, "ready" if c.status == "Successful" else "warn"
+    left = countdown(c.ready_at, now)
+    if c.open_roles:
+        return f"{c.filled}/{c.slots} joined" + (f"  {left}" if left else ""), "ok"
+    if left:
+        return left, "ok"
+    return ("Waiting on tools", "warn") if c.missing_tools else ("Ready", "ready")
+
+
+def crime_missing(c: Crime | None, item_names: dict[int, str]) -> list[str]:
+    if not c:
+        return []
+    lines = [f"Open: {', '.join(c.open_roles)}"] if c.open_roles else []
+    return lines + [f"{who} {'need' if who == 'You' else 'needs'} "
+                    f"{item_names.get(item) or f'item #{item}'}" for who, item in c.missing_tools]
 
 
 # --------------------------------------------------------------- key storage
@@ -186,27 +285,49 @@ class KeyStore:
 # ---------------------------------------------------------------- API client
 
 class TornClient(QObject):
-    ok = Signal(dict)
+    ok = Signal(object)
     failed = Signal(int, str)  # Torn error code (0 for network trouble), message
+    items = Signal(object)  # item id -> name
 
     def __init__(self, url: str = API_URL, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self.url = url
         self.net = QNetworkAccessManager(self)
         self.reply: QNetworkReply | None = None
+        self.key = ""
+        self.extras = True
 
     def fetch(self, key: str) -> None:
         self.cancel()
+        if key != self.key:
+            self.key, self.extras = key, True
+        wanted = f"{SELECTIONS},{EXTRA_SELECTIONS}" if self.extras else SELECTIONS
         # A changing timestamp skips Torn's 29s response cache so countdowns are accurate.
-        req = QNetworkRequest(QUrl(f"{self.url}?selections={SELECTIONS}&timestamp={int(time.time())}"))
-        req.setRawHeader(b"Authorization", f"ApiKey {key}".encode())
+        reply = self.reply = self._get(f"{self.url}?selections={wanted}&timestamp={int(time.time())}")
+        reply.finished.connect(lambda: self._done(reply))
+
+    def fetch_items(self, ids: list[int]) -> None:
+        """Look up item names. Failure is silent: the widget shows item numbers instead."""
+        base = self.url.rsplit("/", 1)[0]
+        reply = self._get(f"{base}/torn/{','.join(map(str, ids))}/items")
+        reply.finished.connect(lambda: self._items_done(reply))
+
+    def _items_done(self, reply: QNetworkReply) -> None:
+        reply.deleteLater()
+        try:
+            self.items.emit({i["id"]: i["name"] for i in json.loads(reply.readAll().data())["items"]})
+        except (ValueError, KeyError, TypeError):
+            pass
+
+    def _get(self, url: str) -> QNetworkReply:
+        req = QNetworkRequest(QUrl(url))
+        req.setRawHeader(b"Authorization", f"ApiKey {self.key}".encode())
         req.setHeader(QNetworkRequest.KnownHeaders.UserAgentHeader, f"{APP}/1.0")
         # Never forward the key to wherever a redirect points.
         req.setAttribute(QNetworkRequest.Attribute.RedirectPolicyAttribute,
                          QNetworkRequest.RedirectPolicy.ManualRedirectPolicy)
         req.setTransferTimeout(15000)
-        reply = self.reply = self.net.get(req)
-        reply.finished.connect(lambda: self._done(reply))
+        return self.net.get(req)
 
     def cancel(self) -> None:
         if self.reply:
@@ -225,6 +346,10 @@ class TornClient(QObject):
         if isinstance(data, dict) and isinstance(data.get("error"), dict):
             err = data["error"]
             code = err.get("code", 0)
+            if code == 16 and self.extras:
+                self.extras = False  # one disallowed selection fails them all
+                self.fetch(self.key)
+                return
             self.failed.emit(code, KEY_ERRORS.get(code) or str(err.get("error", "Torn API error")))
         elif reply.error() != QNetworkReply.NetworkError.NoError:
             self.failed.emit(0, "Can't reach Torn")
@@ -385,13 +510,21 @@ class StatusPage(QWidget):
         self.rows: dict[str, QLabel] = {}
         for i, (key, title) in enumerate((("chain", "Chain"), ("drug", "Drug cooldown"),
                                           ("medical", "Medical cooldown"),
-                                          ("booster", "Booster cooldown"))):
+                                          ("booster", "Booster cooldown"),
+                                          ("virus", "Virus"), ("bank", "City bank"),
+                                          ("crime", "Organized crime"))):
             value = self.rows[key] = label()
             rows.addWidget(label(title, dim=True), i, 0)
             rows.addWidget(value, i, 1, Qt.AlignmentFlag.AlignRight)
         box.addLayout(rows)
+        self.crime_name = label(dim=True)
+        self.missing = label()
+        set_color(self.missing, "#e39a4b")
+        for w in (self.crime_name, self.missing):
+            w.setWordWrap(True)
+            box.addWidget(w)
 
-    def render(self, s: Status, now: float) -> None:
+    def render(self, s: Status, now: float, item_names: dict[int, str]) -> None:
         self.where.setText(s.where)
         set_color(self.where, STATE_COLORS.get(s.state, TONES["ok"]))
         self.until.setText(countdown(s.until, now))
@@ -405,9 +538,21 @@ class StatusPage(QWidget):
             full.setText(f"full in {left}" if left else "")
             bar.setRange(0, max(b.maximum, 1))
             bar.setValue(min(b.current, bar.maximum()))  # happy can go over its maximum
-        text, tone = chain_text(s, now)
-        self.rows["chain"].setText(text)
-        set_color(self.rows["chain"], TONES[tone])
+        for key, describe in (("chain", chain_text), ("virus", virus_text),
+                              ("bank", bank_text), ("crime", crime_text)):
+            text, tone = describe(s, now)
+            self.rows[key].setText(text)
+            set_color(self.rows[key], TONES[tone])
+        hint = "" if s.has_extras else "Use ⋯ → Change API key, then Create a key"
+        self.rows["virus"].setToolTip(hint or s.virus_name)
+        self.rows["crime"].setToolTip(hint)
+        self.rows["bank"].setToolTip(f"${s.bank_amount:,} + ${s.bank_profit:,} profit"
+                                     if s.bank_amount else "")
+        self.crime_name.setText(f"{s.crime.name} (level {s.crime.difficulty})" if s.crime else "")
+        self.crime_name.setVisible(bool(s.crime))
+        missing = crime_missing(s.crime, item_names)
+        self.missing.setText("\n".join(missing))
+        self.missing.setVisible(bool(missing))
         for key, at in s.cooldowns.items():
             left = countdown(at, now)
             self.rows[key].setText(left or "Ready")
@@ -425,6 +570,8 @@ class Widget(QWidget):
         self.updated_at = 0.0
         self.last_fetch = 0.0
         self.next_fetch: float | None = None  # None: polling is off
+        self.item_names: dict[int, str] = {}
+        self.items_asked: set[int] = set()
 
         self.setWindowTitle("Torn status")
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
@@ -469,6 +616,7 @@ class Widget(QWidget):
 
         client.ok.connect(self._on_data)
         client.failed.connect(self._on_error)
+        client.items.connect(self.item_names.update)
         self.timer = QTimer(self, interval=1000)
         self.timer.timeout.connect(self._tick)
 
@@ -478,6 +626,7 @@ class Widget(QWidget):
 
     def start(self) -> None:
         if self.demo:
+            self.item_names[1] = "Sample Tool"
             self._on_data(demo_payload())
         elif key := self.store.load():
             self.key = key
@@ -533,6 +682,7 @@ class Widget(QWidget):
 
     def _try_key(self, key: str) -> None:
         self.pending_key = key
+        self.items_asked.clear()  # the new key may be allowed to look up names
         self.client.fetch(key)
 
     def _fetch(self) -> None:
@@ -564,6 +714,11 @@ class Widget(QWidget):
         self.status, self.updated_at = status, now
         self._show_setup(False)
         self.title.setText(f"{status.name} [{status.level}]")
+        needed = {i for _, i in status.crime.missing_tools} if status.crime else set()
+        if new := needed - self.item_names.keys() - self.items_asked:
+            self.items_asked |= new
+            if not self.demo:
+                self.client.fetch_items(sorted(new))
         set_color(self.footer, TONES["idle"])
         self._tick()
 
@@ -584,7 +739,7 @@ class Widget(QWidget):
     def _tick(self) -> None:
         now = time.time()
         if self.status and self.page.isVisibleTo(self):
-            self.page.render(self.status, now)
+            self.page.render(self.status, now, self.item_names)
             if self.footer.styleSheet() != f"color: {TONES['warn']};":
                 self.footer.setText("Sample data" if self.demo else
                                     f"Updated {max(0, int(now - self.updated_at))}s ago")
@@ -611,6 +766,12 @@ def demo_payload() -> dict:
     def bar(cur, top, full):
         return {"current": cur, "maximum": top, "increment": 5, "interval": 600,
                 "tick_time": 120, "full_time": full}
+
+    def slot(role, tag, user, has_tool=True):
+        return {"position": role, "position_info": {"id": "P1", "label": tag},
+                "item_requirement": {"id": 1, "is_reusable": True, "is_available": has_tool},
+                "user": {"id": len(user), "name": user} if user else None,
+                "checkpoint_pass_rate": 70}
     return {
         "profile": {"id": 1, "name": "Duke", "level": 42, "status": {
             "description": "Traveling to Japan", "details": None, "state": "Traveling",
@@ -620,7 +781,15 @@ def demo_payload() -> dict:
                  "chain": {"id": 1, "current": 137, "max": 250, "timeout": 214, "modifier": 1.5,
                            "cooldown": 0, "start": now - 3000, "end": now + 214}},
         "cooldowns": {"drug": 15342, "medical": 0, "booster": 93000},
-        "money": {"wallet": 1284650},
+        "money": {"wallet": 1284650, "city_bank": {
+            "amount": 2000000000, "profit": 254000000, "duration": 90, "interest_rate": 51.5,
+            "until": now + 1050000, "invested_at": now - 6726000}},
+        "virus": {"item": {"id": 2, "name": "Sample Virus"}, "until": now + 52000},
+        "organizedCrime": {
+            "id": 1, "name": "Sample Crime", "difficulty": 6, "status": "Recruiting",
+            "ready_at": now + 130000, "expired_at": now + 300000,
+            "slots": [slot("Muscle", "#1", "A", False), slot("Muscle", "#2", ""),
+                      slot("Hacker", "", "Bo", False), slot("Lookout", "", "Cat")]},
         "travel": {"destination": "Japan", "method": "Airstrip", "departed_at": now - 3000,
                    "arrival_at": now + 6420, "time_left": 6420},
     }

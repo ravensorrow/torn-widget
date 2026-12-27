@@ -35,7 +35,12 @@ def server():
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             srv.seen.append((self.path, self.headers.get("Authorization")))
-            body = json.dumps(srv.reply).encode() if srv.reply is not None else b"<html>"
+            reply = srv.reply
+            if "/torn/" in self.path:
+                reply = {"items": [{"id": 1, "name": "Crowbar"}]}
+            elif srv.old_key and "virus" in self.path:
+                reply = {"error": {"code": 16, "error": "Access level"}}
+            body = json.dumps(reply).encode() if reply is not None else b"<html>"
             self.send_response(srv.code)
             if srv.code == 302:
                 self.send_header("Location", f"http://127.0.0.1:{srv.server_port}/elsewhere")
@@ -47,7 +52,7 @@ def server():
             pass
 
     srv = HTTPServer(("127.0.0.1", 0), Handler)
-    srv.seen, srv.reply, srv.code = [], tw.demo_payload(), 200
+    srv.seen, srv.reply, srv.code, srv.old_key = [], tw.demo_payload(), 200, False
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     yield srv
     srv.shutdown()
@@ -154,6 +159,75 @@ def test_first_run_connects_and_saves(app, server, make):
     assert w.page.rows["medical"].text() == "Ready"
     assert w.page.rows["drug"].text().startswith("4:15:")
     assert w.page.bars["happy"][0].text() == "4,820/4,525"
+
+
+def test_bank_virus_and_crime_rows(app, server, make):
+    w, _ = make(KEY)
+    wait(app, lambda: w.item_names)
+    w._tick()
+    rows = {k: v.text() for k, v in w.page.rows.items()}
+    assert rows["bank"].startswith("$2b  12d") and rows["virus"].startswith("14:26:")
+    assert rows["crime"] == "3/4 joined  1d 12h"
+    assert w.page.missing.text() == "Open: Muscle #2\nYou need Crowbar\nBo needs Crowbar"
+    assert w.page.crime_name.text() == "Sample Crime (level 6)"
+
+
+def test_item_names_are_asked_for_once(app, server, make):
+    w, _ = make(KEY)
+    wait(app, lambda: w.item_names)
+    w.next_fetch = 1
+    wait(app, lambda: sum("/user" in p for p, _ in server.seen) == 2 and not w.client.reply)
+    assert [p for p, _ in server.seen if "/torn/" in p] == ["/v2/torn/1/items"]
+
+
+def test_older_key_still_works_without_extras(app, server, make):
+    server.old_key = True
+    for k in ("virus", "organizedCrime"):
+        del server.reply[k]
+    w, _ = make(KEY)
+    wait(app, lambda: w.page.isVisible())
+    assert w.page.rows["virus"].text() == w.page.rows["crime"].text() == "Needs a new key"
+    assert w.page.rows["bank"].text().startswith("$2b")
+    w.next_fetch = 1
+    wait(app, lambda: len(server.seen) == 3)
+    assert "virus" not in server.seen[2][0]  # doesn't keep asking for what was refused
+    server.old_key, server.reply = False, tw.demo_payload()
+    w._show_setup(True)
+    enter_key(w, KEY[::-1])
+    wait(app, lambda: w.page.rows["virus"].text() != "Needs a new key")
+
+
+def test_crime_states():
+    now, data = 1_800_000_000, tw.demo_payload()
+    oc = data["organizedCrime"]
+    parse = lambda: tw.parse_status(data, now)
+    text = lambda: tw.crime_text(parse(), now)
+    oc.update(status="Planning", ready_at=now + 3600)
+    del oc["slots"][1]
+    assert text() == ("1:00:00", "ok")
+    oc["ready_at"] = now - 5
+    assert text() == ("Waiting on tools", "warn")
+    for s in oc["slots"]:
+        s["item_requirement"] = None
+    assert text() == ("Ready", "ready") and not tw.crime_missing(parse().crime, {})
+    oc["status"] = "Failure"
+    assert text() == ("Failure", "warn")
+    data["organizedCrime"] = {"code": 27, "error": "Must be migrated"}
+    assert text() == ("Faction isn't on OC 2.0", "idle")
+    data["organizedCrime"] = None
+    assert text() == ("Not in a crime", "idle")
+
+
+def test_bank_and_virus_when_idle_or_done():
+    now, data = 1_800_000_000, tw.demo_payload()
+    data["virus"] = None
+    data["money"]["city_bank"]["until"] = now - 5
+    s = tw.parse_status(data, now)
+    assert tw.virus_text(s, now) == ("Ready", "ready")
+    assert tw.bank_text(s, now) == ("$2b  Ready", "ready")
+    data["money"]["city_bank"] = None
+    assert tw.bank_text(tw.parse_status(data, now), now) == ("No investment", "idle")
+    assert [tw.short_money(n) for n in (950, 1500, 1_999_999_999)] == ["$950", "$1.5k", "$1.99b"]
 
 
 def test_malformed_key_never_sent(server, make):
