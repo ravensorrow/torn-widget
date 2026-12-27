@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
@@ -38,6 +39,15 @@ def server():
             reply = srv.reply
             if "/torn/" in self.path:
                 reply = {"items": [{"id": 1, "name": "Crowbar"}]}
+            elif "/user/races" in self.path:
+                reply = {"error": {"code": 16, "error": "Access"}} if srv.old_key else srv.races
+            elif "/racing/tracks" in self.path:
+                reply = {"tracks": [{"id": 1, "title": "Docks", "description": ""}]}
+            elif "racingrecords" in self.path:
+                reply = {"racingrecords": [{"track": {"id": 1, "name": "Docks"}, "records": [
+                    {"car_id": 10, "car_name": "Sample Car A", "lap_time": 100}]}]}
+            elif "/user/2/basic" in self.path:
+                reply = {"profile": {"id": 2, "name": "Speedy"}}
             elif srv.old_key and "virus" in self.path:
                 reply = {"error": {"code": 16, "error": "Access level"}}
             body = json.dumps(reply).encode() if reply is not None else b"<html>"
@@ -53,6 +63,7 @@ def server():
 
     srv = HTTPServer(("127.0.0.1", 0), Handler)
     srv.seen, srv.reply, srv.code, srv.old_key = [], tw.demo_payload(), 200, False
+    srv.races = {"races": []}
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     yield srv
     srv.shutdown()
@@ -176,7 +187,7 @@ def test_item_names_are_asked_for_once(app, server, make):
     w, _ = make(KEY)
     wait(app, lambda: w.item_names)
     w.next_fetch = 1
-    wait(app, lambda: sum("/user" in p for p, _ in server.seen) == 2 and not w.client.reply)
+    wait(app, lambda: sum("/user/races" in p for p, _ in server.seen) == 2)
     assert [p for p, _ in server.seen if "/torn/" in p] == ["/v2/torn/1/items"]
 
 
@@ -189,8 +200,11 @@ def test_older_key_still_works_without_extras(app, server, make):
     assert w.page.rows["virus"].text() == w.page.rows["crime"].text() == "Needs a new key"
     assert w.page.rows["bank"].text().startswith("$2b")
     w.next_fetch = 1
-    wait(app, lambda: len(server.seen) == 3)
-    assert "virus" not in server.seen[2][0]  # doesn't keep asking for what was refused
+    main = lambda: [p for p, _ in server.seen if "selections" in p]
+    wait(app, lambda: len(main()) == 3 and not w.client.reply)
+    assert "virus" not in main()[2]  # doesn't keep asking for what was refused
+    assert sum("/user/races" in p for p, _ in server.seen) == 1
+    assert w.page.race_state.text() == "Needs a new key"
     server.old_key, server.reply = False, tw.demo_payload()
     w._show_setup(True)
     enter_key(w, KEY[::-1])
@@ -228,6 +242,69 @@ def test_bank_and_virus_when_idle_or_done():
     data["money"]["city_bank"] = None
     assert tw.bank_text(tw.parse_status(data, now), now) == ("No investment", "idle")
     assert [tw.short_money(n) for n in (950, 1500, 1_999_999_999)] == ["$950", "$1.5k", "$1.99b"]
+
+
+def test_unset_rows_are_hidden(app, server, make):
+    server.reply["virus"] = server.reply["money"]["city_bank"] = None
+    w, _ = make(KEY)
+    wait(app, lambda: w.page.isVisible() and any("/user/races" in p for p, _ in server.seen))
+    for key in ("virus", "bank"):
+        assert not w.page.rows[key].isVisible() and not w.page.row_titles[key].isVisible()
+    assert w.page.rows["drug"].isVisible() and not w.page.race_box.isVisible()
+
+
+def test_finished_race_until_cleared(app, server, make):
+    server.races = tw.demo_races()
+    w, _ = make(KEY)
+    wait(app, lambda: w.player_names and w.track_names)
+    w._tick()
+    assert w.page.race_state.text() == "2nd of 3" and w.page.race_clear.isVisible()
+    assert w.page.race_info.text().splitlines() == [
+        "Sample Race", "Docks · 5 laps · Sample Car A", "Winner: Speedy",
+        "Your best lap: 1:11.01", "Pot: $3,000,000 in entry fees"]
+    w.page.race_clear.click()
+    assert not w.page.race_box.isVisible()
+    w._on_races(server.races)  # stays cleared on the next update
+    assert not w.page.race_box.isVisible()
+    server.races["races"][0]["id"] += 1
+    w._on_races(server.races)
+    assert w.page.race_box.isVisible()
+
+
+def test_running_race_estimates_lap(app, server, make):
+    server.races = tw.demo_races()
+    race = server.races["races"][0]
+    race.update(status="in_progress")
+    race["schedule"].update(start=int(time.time()) - 250, end=None)
+    for r in race["results"]:
+        r.update(position=None, best_lap_time=None, has_crashed=None)
+    w, _ = make(KEY)
+    wait(app, lambda: w.usual_laps)
+    w._tick()
+    assert w.page.race_state.text() == "Lap ~3/5" and not w.page.race_clear.isVisible()
+    assert "Winner" not in w.page.race_info.text()
+
+
+def test_race_choice_and_wording():
+    now, base = time.time(), tw.demo_races()["races"][0]
+    make_race = lambda id, status, start, end=None: {
+        **base, "id": id, "status": status, "schedule": {"start": int(now + start), "end": end}}
+    pick = lambda *r, cleared=0: getattr(tw.pick_race(list(r), 1, now, cleared), "id", None)
+    old, new = (make_race(i, "finished", -9000, int(now - ago)) for i, ago in ((1, 5000), (2, 60)))
+    soon, later = make_race(3, "open", 60), make_race(4, "open", 600)
+    assert pick(later, soon, old, new) == 3 and pick(soon, make_race(5, "in_progress", -5)) == 5
+    assert pick(old, new) == 2 and pick(old, new, cleared=2) is None and pick() is None
+    assert pick(make_race(6, "finished", -200000, int(now - 100000))) is None
+    race = tw.pick_race([soon], 1, now, 0)
+    assert tw.race_text(race, now, None)[0].startswith("Starts in ")
+    race.status = "in_progress"
+    assert tw.race_text(replace(race, best_lap=None), now, None)[0] == "Racing, 5 laps"
+    race.status, race.place = "finished", 1
+    assert tw.race_text(race, now, None) == ("1st of 3", "ready")
+    race.crashed = True
+    assert tw.race_text(race, now, None) == ("Crashed", "warn")
+    assert [tw.ordinal(n) for n in (1, 2, 3, 4, 11, 12, 13, 21, 112)] == \
+        ["1st", "2nd", "3rd", "4th", "11th", "12th", "13th", "21st", "112th"]
 
 
 def test_malformed_key_never_sent(server, make):

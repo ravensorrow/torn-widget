@@ -32,10 +32,11 @@ SELECTIONS = "basic,bars,cooldowns,money,travel"
 EXTRA_SELECTIONS = "virus,organizedcrime"  # left out if the key doesn't allow them
 NEW_KEY_URL = (
     "https://www.torn.com/preferences.php#tab=api?step=addNewKey"
-    f"&title=Desktop%20widget&user={SELECTIONS},{EXTRA_SELECTIONS}&torn=items"
+    f"&title=Desktop%20widget&user={SELECTIONS},{EXTRA_SELECTIONS},races,racingrecords&torn=items&racing=tracks"
 )
 POLL_SECONDS = 30
 MIN_REFRESH_SECONDS = 5
+RACE_RESULT_SECONDS = 24 * 3600  # how long a finished race stays up if not cleared
 
 # Torn error codes that retrying can't fix. Repeating a bad key can get an IP banned.
 KEY_ERRORS = {
@@ -69,6 +70,25 @@ class Crime:
     slots: int
     open_roles: list[str]
     missing_tools: list[tuple[str, int]]  # (who, item id)
+
+
+@dataclass
+class Race:
+    id: int
+    title: str
+    track_id: int
+    status: str  # open, in_progress or finished
+    laps: int
+    start: int
+    drivers: int
+    max_drivers: int
+    pot: int  # entry fees added up; Torn doesn't report the actual prize
+    car: str
+    car_item_id: int | None
+    best_lap: float | None
+    place: int | None
+    crashed: bool
+    winner_id: int | None
 
 
 @dataclass
@@ -173,6 +193,31 @@ def parse_status(data: dict, now: float) -> Status:
     )
 
 
+def pick_race(races: list[dict], my_id: int, now: float, cleared: int) -> Race | None:
+    """The race to show: running, else next to start, else the latest recent result."""
+    def when(r: dict) -> int:
+        return r["schedule"]["end"] or r["schedule"]["start"]
+
+    running = [r for r in races if r["status"] == "in_progress"]
+    waiting = sorted((r for r in races if r["status"] == "open"), key=lambda r: r["schedule"]["start"])
+    done = sorted((r for r in races if r["status"] == "finished"), key=when, reverse=True)
+    # Only the latest result counts, so clearing it doesn't bring back an older one.
+    done = [r for r in done[:1] if r["id"] != cleared and now - when(r) < RACE_RESULT_SECONDS]
+    for r in running + waiting + done:
+        me = next((x for x in r["results"] if x["driver_id"] == my_id), {})
+        return Race(
+            id=r["id"], title=r["title"], track_id=r["track_id"], status=r["status"],
+            laps=r["laps"], start=r["schedule"]["start"], drivers=r["participants"]["current"],
+            max_drivers=r["participants"]["maximum"],
+            pot=(r["requirements"]["join_fee"] or 0) * r["participants"]["current"],
+            car=me.get("car_item_name", ""), car_item_id=me.get("car_item_id"),
+            best_lap=me.get("best_lap_time"), place=me.get("position"),
+            crashed=bool(me.get("has_crashed")),
+            winner_id=next((x["driver_id"] for x in r["results"] if x["position"] == 1), None),
+        )
+    return None
+
+
 def countdown(at: float | None, now: float) -> str:
     """'' once passed, else 4:05, 1:02:03 or 2d 3h."""
     left = int(at - now) if at else 0
@@ -232,6 +277,48 @@ def crime_text(s: Status, now: float) -> tuple[str, str]:
     return ("Waiting on tools", "warn") if c.missing_tools else ("Ready", "ready")
 
 
+def ordinal(n: int) -> str:
+    suffix = "th" if 10 <= n % 100 <= 20 else {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+    return f"{n}{suffix}"
+
+
+def lap_time(seconds: float) -> str:
+    hundredths = round(seconds * 100)
+    return f"{hundredths // 6000}:{hundredths // 100 % 60:02}.{hundredths % 100:02}"
+
+
+def race_text(r: Race, now: float, usual_lap: float | None) -> tuple[str, str]:
+    if r.status == "open":
+        left = countdown(r.start, now)
+        return f"Starts in {left}" if left else "Waiting to start", "ok"
+    if r.status == "in_progress":
+        # Torn doesn't report the current lap, so estimate it from a known lap time.
+        lap = r.best_lap or usual_lap
+        if not lap:
+            return f"Racing, {r.laps} laps", "ok"
+        return f"Lap ~{min(r.laps, int(max(0, now - r.start) / lap) + 1)}/{r.laps}", "ok"
+    if r.crashed:
+        return "Crashed", "warn"
+    if not r.place:
+        return "Finished", "ok"
+    return f"{ordinal(r.place)} of {r.drivers}", "ready" if r.place == 1 else "ok"
+
+
+def race_lines(r: Race, my_id: int, tracks: dict[int, str], names: dict[int, str]) -> list[str]:
+    about = [tracks.get(r.track_id, ""), f"{r.laps} laps" if r.laps != 1 else "1 lap", r.car]
+    lines = [r.title, " · ".join(x for x in about if x)]
+    if r.status == "open":
+        lines.append(f"{r.drivers}/{r.max_drivers} joined")
+    if r.status == "finished" and r.winner_id:
+        winner = "You" if r.winner_id == my_id else names.get(r.winner_id, f"[{r.winner_id}]")
+        lines.append(f"Winner: {winner}")
+    if r.best_lap:
+        lines.append(f"Your best lap: {lap_time(r.best_lap)}")
+    if r.pot:
+        lines.append(f"Pot: ${r.pot:,} in entry fees")
+    return lines
+
+
 def crime_missing(c: Crime | None, item_names: dict[int, str]) -> list[str]:
     if not c:
         return []
@@ -287,7 +374,6 @@ class KeyStore:
 class TornClient(QObject):
     ok = Signal(object)
     failed = Signal(int, str)  # Torn error code (0 for network trouble), message
-    items = Signal(object)  # item id -> name
 
     def __init__(self, url: str = API_URL, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -306,18 +392,24 @@ class TornClient(QObject):
         reply = self.reply = self._get(f"{self.url}?selections={wanted}&timestamp={int(time.time())}")
         reply.finished.connect(lambda: self._done(reply))
 
-    def fetch_items(self, ids: list[int]) -> None:
-        """Look up item names. Failure is silent: the widget shows item numbers instead."""
-        base = self.url.rsplit("/", 1)[0]
-        reply = self._get(f"{base}/torn/{','.join(map(str, ids))}/items")
-        reply.finished.connect(lambda: self._items_done(reply))
+    def lookup(self, path: str, use, denied=lambda: None) -> None:
+        """Fetch secondary data and pass it to use(). Failures are silent, because the
+        widget works without it; denied() runs if the key lacks permission."""
+        key, reply = self.key, self._get(f"{self.url.rsplit('/', 1)[0]}/{path}")
 
-    def _items_done(self, reply: QNetworkReply) -> None:
-        reply.deleteLater()
-        try:
-            self.items.emit({i["id"]: i["name"] for i in json.loads(reply.readAll().data())["items"]})
-        except (ValueError, KeyError, TypeError):
-            pass
+        def done() -> None:
+            reply.deleteLater()
+            if key != self.key:
+                return  # the key was changed meanwhile
+            try:
+                data = json.loads(reply.readAll().data())
+                if "error" not in data:
+                    use(data)
+                elif data["error"]["code"] == 16:
+                    denied()
+            except (ValueError, KeyError, TypeError, AttributeError):
+                pass
+        reply.finished.connect(done)
 
     def _get(self, url: str) -> QNetworkReply:
         req = QNetworkRequest(QUrl(url))
@@ -464,6 +556,8 @@ class SetupPage(QWidget):
 
 
 class StatusPage(QWidget):
+    race_cleared = Signal()
+
     def __init__(self) -> None:
         super().__init__()
         box = QVBoxLayout(self)
@@ -508,13 +602,15 @@ class StatusPage(QWidget):
         rows.setVerticalSpacing(5)
         rows.setColumnStretch(1, 1)
         self.rows: dict[str, QLabel] = {}
+        self.row_titles: dict[str, QLabel] = {}
         for i, (key, title) in enumerate((("chain", "Chain"), ("drug", "Drug cooldown"),
                                           ("medical", "Medical cooldown"),
                                           ("booster", "Booster cooldown"),
                                           ("virus", "Virus"), ("bank", "City bank"),
                                           ("crime", "Organized crime"))):
             value = self.rows[key] = label()
-            rows.addWidget(label(title, dim=True), i, 0)
+            name = self.row_titles[key] = label(title, dim=True)
+            rows.addWidget(name, i, 0)
             rows.addWidget(value, i, 1, Qt.AlignmentFlag.AlignRight)
         box.addLayout(rows)
         self.crime_name = label(dim=True)
@@ -523,6 +619,34 @@ class StatusPage(QWidget):
         for w in (self.crime_name, self.missing):
             w.setWordWrap(True)
             box.addWidget(w)
+
+        self.race_box = QWidget()
+        race = QVBoxLayout(self.race_box)
+        race.setContentsMargins(0, 0, 0, 0)
+        race.setSpacing(5)
+        self.race_state, self.race_info = label(), label(dim=True)
+        self.race_info.setWordWrap(True)
+        self.race_clear = QToolButton(text="×", toolTip="Clear this result")
+        self.race_clear.setAccessibleName("Clear race result")
+        self.race_clear.clicked.connect(self.race_cleared)
+        head = QHBoxLayout()
+        head.addWidget(label("Race"), 1)
+        head.addWidget(self.race_state)
+        head.addWidget(self.race_clear)
+        race.addWidget(line())
+        race.addLayout(head)
+        race.addWidget(self.race_info)
+        self.race_box.hide()
+        box.addWidget(self.race_box)
+
+    def render_race(self, state: tuple[str, str] | None, lines: list[str], clearable: bool) -> None:
+        self.race_box.setVisible(state is not None)
+        if state:
+            self.race_state.setText(state[0])
+            set_color(self.race_state, TONES[state[1]])
+            self.race_info.setText("\n".join(lines))
+            self.race_info.setVisible(bool(lines))
+            self.race_clear.setVisible(clearable)
 
     def render(self, s: Status, now: float, item_names: dict[int, str]) -> None:
         self.where.setText(s.where)
@@ -543,6 +667,10 @@ class StatusPage(QWidget):
             text, tone = describe(s, now)
             self.rows[key].setText(text)
             set_color(self.rows[key], TONES[tone])
+        for key, shown in (("virus", bool(s.virus_until) or not s.has_extras),
+                           ("bank", bool(s.bank_amount))):
+            self.rows[key].setVisible(shown)
+            self.row_titles[key].setVisible(shown)
         hint = "" if s.has_extras else "Use ⋯ → Change API key, then Create a key"
         self.rows["virus"].setToolTip(hint or s.virus_name)
         self.rows["crime"].setToolTip(hint)
@@ -571,7 +699,13 @@ class Widget(QWidget):
         self.last_fetch = 0.0
         self.next_fetch: float | None = None  # None: polling is off
         self.item_names: dict[int, str] = {}
-        self.items_asked: set[int] = set()
+        self.track_names: dict[int, str] = {}
+        self.player_names: dict[int, str] = {}
+        self.usual_laps: dict[tuple[int, int], float] = {}  # (track, car) -> my record
+        self.my_id = 0
+        self.race: Race | None = None
+        self.race_denied = False
+        self.asked: set[str] = set()
 
         self.setWindowTitle("Torn status")
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
@@ -608,6 +742,7 @@ class Widget(QWidget):
         box.addLayout(head)
 
         self.setup, self.page = SetupPage(), StatusPage()
+        self.page.race_cleared.connect(self._clear_race)
         self.setup.submitted.connect(self._try_key)
         self.footer = label(dim=True)
         self.footer.setWordWrap(True)
@@ -616,7 +751,6 @@ class Widget(QWidget):
 
         client.ok.connect(self._on_data)
         client.failed.connect(self._on_error)
-        client.items.connect(self.item_names.update)
         self.timer = QTimer(self, interval=1000)
         self.timer.timeout.connect(self._tick)
 
@@ -627,7 +761,9 @@ class Widget(QWidget):
     def start(self) -> None:
         if self.demo:
             self.item_names[1] = "Sample Tool"
+            self.track_names[1], self.player_names[2] = "Sample Track", "Bo"
             self._on_data(demo_payload())
+            self._on_races(demo_races())
         elif key := self.store.load():
             self.key = key
             self._show_setup(False)
@@ -682,7 +818,8 @@ class Widget(QWidget):
 
     def _try_key(self, key: str) -> None:
         self.pending_key = key
-        self.items_asked.clear()  # the new key may be allowed to look up names
+        self.asked.clear()  # the new key may be allowed more
+        self.race, self.race_denied = None, False
         self.client.fetch(key)
 
     def _fetch(self) -> None:
@@ -714,13 +851,55 @@ class Widget(QWidget):
         self.status, self.updated_at = status, now
         self._show_setup(False)
         self.title.setText(f"{status.name} [{status.level}]")
-        needed = {i for _, i in status.crime.missing_tools} if status.crime else set()
-        if new := needed - self.item_names.keys() - self.items_asked:
-            self.items_asked |= new
-            if not self.demo:
-                self.client.fetch_items(sorted(new))
+        self.my_id = data["profile"]["id"]
+        for item in {i for _, i in status.crime.missing_tools} if status.crime else ():
+            if item not in self.item_names:
+                self._ask_once(f"torn/{item}/items", lambda d: self.item_names.update(
+                    {i["id"]: i["name"] for i in d["items"]}))
+        if not self.demo and not self.race_denied:
+            self.client.lookup(f"user/races?limit=5&sort=DESC&timestamp={int(now)}",
+                               self._on_races, self._deny_races)
         set_color(self.footer, TONES["idle"])
         self._tick()
+
+    def _ask_once(self, path: str, use) -> None:
+        if not self.demo and path not in self.asked:
+            self.asked.add(path)
+            self.client.lookup(path, use)
+
+    def _on_races(self, data: dict) -> None:
+        cleared = self.settings.value("cleared_race", 0, int)
+        self.race = r = pick_race(data["races"], self.my_id, time.time(), cleared)
+        if r:
+            self._ask_once("racing/tracks", lambda d: self.track_names.update(
+                {t["id"]: t["title"] for t in d["tracks"]}))
+            if r.status == "in_progress":
+                self._ask_once(f"user/racingrecords?timestamp={r.id}", lambda d: self.usual_laps.update(
+                    {(t["track"]["id"], c["car_id"]): c["lap_time"]
+                     for t in d["racingrecords"] for c in t["records"]}))
+            if r.status == "finished" and r.winner_id not in (None, self.my_id, *self.player_names):
+                self._ask_once(f"user/{r.winner_id}/basic", lambda d: self.player_names.update(
+                    {d["profile"]["id"]: d["profile"]["name"]}))
+        self._tick()
+
+    def _deny_races(self) -> None:
+        self.race_denied = True
+        self._tick()
+
+    def _clear_race(self) -> None:
+        if self.race:
+            self.settings.setValue("cleared_race", self.race.id)
+            self.race = None
+            self._tick()
+
+    def _render_race(self, now: float) -> None:
+        if r := self.race:
+            usual = self.usual_laps.get((r.track_id, r.car_item_id))
+            self.page.render_race(race_text(r, now, usual),
+                                  race_lines(r, self.my_id, self.track_names, self.player_names),
+                                  r.status == "finished")
+        else:
+            self.page.render_race(("Needs a new key", "idle") if self.race_denied else None, [], False)
 
     def _on_error(self, code: int, message: str) -> None:
         if self.pending_key:
@@ -740,6 +919,7 @@ class Widget(QWidget):
         now = time.time()
         if self.status and self.page.isVisibleTo(self):
             self.page.render(self.status, now, self.item_names)
+            self._render_race(now)
             if self.footer.styleSheet() != f"color: {TONES['warn']};":
                 self.footer.setText("Sample data" if self.demo else
                                     f"Updated {max(0, int(now - self.updated_at))}s ago")
@@ -793,6 +973,23 @@ def demo_payload() -> dict:
         "travel": {"destination": "Japan", "method": "Airstrip", "departed_at": now - 3000,
                    "arrival_at": now + 6420, "time_left": 6420},
     }
+
+
+def demo_races() -> dict:
+    now = int(time.time())
+
+    def result(driver, car, place, lap):
+        return {"driver_id": driver, "position": place, "car_id": driver, "car_item_id": 10,
+                "car_item_name": car, "car_class": "A", "has_crashed": False,
+                "best_lap_time": lap, "race_time": lap * 5, "time_ended": now - 600}
+    return {"races": [{
+        "id": 77, "title": "Sample Race", "track_id": 1, "creator_id": 2, "status": "finished",
+        "laps": 5, "participants": {"minimum": 2, "maximum": 6, "current": 3},
+        "schedule": {"join_from": now - 3600, "join_until": now - 1200, "start": now - 1200,
+                     "end": now - 600},
+        "requirements": {"join_fee": 1000000}, "is_official": False, "skill_gain": 0.01,
+        "results": [result(2, "Sample Car B", 1, 70.5), result(1, "Sample Car A", 2, 71.01),
+                    result(3, "Sample Car C", 3, 75.0)]}]}
 
 
 def main() -> int:

@@ -2,7 +2,8 @@
 
 A small desktop card for Windows, macOS and Linux showing your Torn location/status, cash on hand,
 energy, nerve, happy, life, chain, drug/medical/booster cooldowns, virus programming, city bank
-investment, and your organized crime with any open roles and missing tools. It updates every 30 seconds,
+investment, your organized crime with any open roles and missing tools, and your current or latest race.
+Virus, bank and race only appear when there is something to show. It updates every 30 seconds,
 and countdowns tick live in between.
 
 ## Install
@@ -62,8 +63,9 @@ If Linux reports that the Qt platform plugin "xcb" could not be loaded, install 
 ## API key
 
 **Create a key** opens Torn with only the needed permissions selected: `basic`, `bars`, `cooldowns`,
-`money`, `travel`, `virus`, `organizedcrime`, and Torn `items` (for tool names). A key made without the
-last three still works, but the virus and organized crime rows say "Needs a new key". An existing Limited or Full access key works too, but can read far more.
+`money`, `travel`, `virus`, `organizedcrime`, `races`, `racingrecords`, plus Torn `items` and Racing
+`tracks` for names. A key made without the newer ones still works, but the parts it can't read say "Needs a
+new key". An existing Limited or Full access key works too, but can read far more.
 
 The key is kept in Windows Credential Manager, macOS Keychain or the Linux Secret Service. If none
 is available it goes in an owner-only file in your config folder; hover over the footer right after
@@ -74,6 +76,12 @@ connecting to see which. It is only ever sent to `api.torn.com`.
 Drag it anywhere. The ⋯ menu (or right-click) has Keep on top, Change/Forget API key, and Quit.
 Ctrl+C in the terminal that started it also quits.
 On Wayland, the compositor controls "keep on top" and window position, so use its own pin or rule.
+
+## Races
+
+A finished race stays for 24 hours, until you press × or join another one. Torn's racing API doesn't report
+the current lap or prizes, so the lap is an estimate (`~`) from your lap record in that car, and the pot
+is the entry fees added up. Item prizes aren't shown.
 
 ## Test
 
