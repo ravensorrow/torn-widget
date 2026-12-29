@@ -5,12 +5,14 @@
 """Run with:  uv run test_torn_widget.py      (uses a local fake Torn server, never the real one)"""
 import json
 import os
+import plistlib
 import signal
 import stat
 import subprocess
 import sys
 import threading
 import time
+import uuid
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -89,10 +91,10 @@ class MemoryStore:
 def make(app, server, tmp_path):
     made = []
 
-    def build(key=None):
+    def build(key=None, startup=None):
         store = MemoryStore(key)
         w = tw.Widget(store, tw.TornClient(f"http://127.0.0.1:{server.server_port}/v2/user"),
-                      QSettings(str(tmp_path / "s.ini"), QSettings.Format.IniFormat))
+                      QSettings(str(tmp_path / "s.ini"), QSettings.Format.IniFormat), startup=startup)
         w.start()
         w.show()
         made.append(w)
@@ -380,6 +382,97 @@ def test_file_fallback_is_private(monkeypatch, tmp_path):
         assert stat.S_IMODE(store.file.stat().st_mode) == 0o600
     store.clear()
     assert store.load() is None
+
+
+UV = os.path.abspath("/some dir/uv")
+SCRIPT = str(tw.Path(tw.__file__).resolve())
+
+
+@pytest.fixture(params=["win32", "darwin", "linux"])
+def startup(request, monkeypatch, tmp_path):
+    """Writes to a scratch registry key or folder, never the real sign-in entries."""
+    monkeypatch.setattr(tw.shutil, "which", lambda name: UV)
+    s = tw.Startup(request.param)
+    s.file = tmp_path / "new folder" / s.file.name
+    if request.param != "win32":
+        yield s
+        return
+    winreg = pytest.importorskip("winreg")
+    s.RUN_KEY = rf"Software\torn-widget-test-{uuid.uuid4()}"
+    yield s
+    try:
+        winreg.DeleteKey(winreg.HKEY_CURRENT_USER, s.RUN_KEY)
+    except FileNotFoundError:
+        pass
+
+
+def test_startup_on_and_off(startup):
+    assert not startup.enabled()
+    startup.set(False)  # already off is fine
+    startup.set(True)
+    startup.set(True)
+    assert startup.enabled()
+    startup.set(False)
+    assert not startup.enabled()
+
+
+def test_startup_quoting(startup, monkeypatch):
+    args = [UV, "run", "--gui-script", SCRIPT]
+    assert startup.command() == args
+    if startup.platform == "win32":
+        import winreg
+        startup.set(True)
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, startup.RUN_KEY) as k:
+            value = winreg.QueryValueEx(k, tw.APP)[0]
+        assert value == subprocess.list2cmdline(args) and value.startswith(f'"{UV}" run')
+    elif startup.platform == "darwin":
+        startup.set(True)
+        entry = plistlib.loads(startup.file.read_bytes())
+        assert entry["ProgramArguments"] == args and entry["RunAtLoad"] is True
+    else:
+        monkeypatch.setattr(startup, "command", lambda: ["/a b/uv", r'/50%/$x`"\y'])
+        startup.set(True)
+        exec_line = startup.file.read_text().splitlines()[-1]
+        assert exec_line == r'Exec="/a b/uv" "/50%%/\\$x\\`\\"\\\\y"'
+
+
+def test_startup_without_uv(startup, monkeypatch):
+    monkeypatch.setattr(tw.shutil, "which", lambda name: None)
+    monkeypatch.delenv("UV", raising=False)
+    with pytest.raises(OSError, match="uv not found"):
+        startup.set(True)
+    assert not startup.enabled()
+
+
+def test_startup_menu(app, server, make, startup, monkeypatch):
+    w, _ = make(KEY, startup)
+    wait(app, lambda: w.page.isVisible())
+    item = w.at_sign_in
+    assert not item.isChecked()
+    item.trigger()
+    assert item.isChecked() and startup.enabled()
+
+    startup.set(False)  # changed outside the widget
+    calls = []
+    monkeypatch.setattr(startup, "set", calls.append)
+    w.menu.aboutToShow.emit()
+    assert not item.isChecked() and not calls
+
+    def fail(on):
+        raise PermissionError(13, "Permission denied")
+    monkeypatch.setattr(startup, "set", fail)
+    item.trigger()
+    w._tick()
+    assert not item.isChecked() and "Permission denied" in w.footer.text()
+
+    w._show_setup(True)
+    item.trigger()
+    assert not item.isChecked() and "Permission denied" in w.setup.message.text()
+
+
+def test_startup_not_offered_by_default(app, server, make):
+    w, _ = make()
+    assert "Start at sign-in" not in [a.text() for a in w.menu.actions()]
 
 
 @pytest.mark.skipif(os.name != "posix", reason="needs POSIX signals")

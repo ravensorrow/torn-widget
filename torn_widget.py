@@ -10,8 +10,11 @@ from __future__ import annotations
 
 import json
 import os
+import plistlib
 import re
+import shutil
 import signal
+import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
@@ -369,6 +372,72 @@ class KeyStore:
         self.file.unlink(missing_ok=True)
 
 
+# ---------------------------------------------------------- start at sign-in
+
+class Startup:
+    """Per-user sign-in entry: a Run value on Windows, a LaunchAgent on macOS, XDG autostart on Linux."""
+
+    RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+    def __init__(self, platform: str = sys.platform) -> None:
+        self.platform = platform
+        if platform == "darwin":
+            self.file = Path.home() / "Library" / "LaunchAgents" / f"{APP}.plist"
+        else:
+            base = os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config"
+            self.file = Path(base) / "autostart" / f"{APP}.desktop"
+
+    def command(self) -> list[str]:
+        # Not sys.executable: under uv that is a cached environment that can be cleaned up.
+        # uvw is uv without a console window; only Windows has it.
+        uv = (self.platform == "win32" and shutil.which("uvw")) or shutil.which("uv") or os.environ.get("UV")
+        if not uv:
+            raise FileNotFoundError("uv not found")
+        return [os.path.abspath(uv), "run", "--gui-script", str(Path(__file__).resolve())]
+
+    def enabled(self) -> bool:
+        if self.platform != "win32":
+            return self.file.exists()
+        import winreg
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, self.RUN_KEY) as k:
+                return bool(winreg.QueryValueEx(k, APP)[0])
+        except OSError:
+            return False
+
+    def set(self, on: bool) -> None:
+        """Raises OSError if uv is missing or the entry can't be changed."""
+        if self.platform == "win32":
+            self._set_run_value(subprocess.list2cmdline(self.command()) if on else None)
+        elif on:
+            data = self._plist() if self.platform == "darwin" else self._desktop_entry()
+            self.file.parent.mkdir(parents=True, exist_ok=True)
+            self.file.write_bytes(data)
+        else:
+            self.file.unlink(missing_ok=True)
+
+    def _set_run_value(self, command: str | None) -> None:
+        import winreg
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, self.RUN_KEY) as k:
+            if command:
+                winreg.SetValueEx(k, APP, 0, winreg.REG_SZ, command)
+            else:
+                try:
+                    winreg.DeleteValue(k, APP)
+                except FileNotFoundError:
+                    pass
+
+    def _plist(self) -> bytes:
+        return plistlib.dumps({"Label": APP, "ProgramArguments": self.command(), "RunAtLoad": True})
+
+    def _desktop_entry(self) -> bytes:
+        # The spec escapes twice: once inside the quotes, then every backslash in the value.
+        args = (re.sub(r'(["`$\\])', r"\\\1", a).replace("\\", "\\\\").replace("%", "%%")
+                for a in self.command())
+        line = " ".join(f'"{a}"' for a in args)
+        return f"[Desktop Entry]\nType=Application\nName=Torn status\nExec={line}\n".encode()
+
+
 # ---------------------------------------------------------------- API client
 
 class TornClient(QObject):
@@ -689,9 +758,10 @@ class StatusPage(QWidget):
 
 class Widget(QWidget):
     def __init__(self, store: KeyStore, client: TornClient, settings: QSettings,
-                 demo: bool = False) -> None:
+                 demo: bool = False, startup: Startup | None = None) -> None:
         super().__init__()
         self.store, self.client, self.settings, self.demo = store, client, settings, demo
+        self.startup = startup  # None: not offered
         self.key: str | None = None
         self.pending_key: str | None = None
         self.status: Status | None = None
@@ -782,6 +852,11 @@ class Widget(QWidget):
         pin = QAction("Keep on top", menu, checkable=True, checked=on_top)
         pin.toggled.connect(self._set_on_top)
         menu.addAction(pin)
+        if self.startup:
+            self.at_sign_in = QAction("Start at sign-in", menu, checkable=True)
+            self.at_sign_in.triggered.connect(self._set_startup)  # not toggled: setChecked would fire it
+            menu.aboutToShow.connect(lambda: self.at_sign_in.setChecked(self.startup.enabled()))
+            menu.addAction(self.at_sign_in)
         menu.addSeparator()
         menu.addAction("Change API key…", lambda: self._show_setup(True))
         menu.addAction("Forget API key", self._forget)
@@ -793,6 +868,18 @@ class Widget(QWidget):
         self.settings.setValue("on_top", on)
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, on)
         self.show()  # changing flags hides the window
+
+    def _set_startup(self, on: bool) -> None:
+        try:
+            self.startup.set(on)
+        except OSError as e:
+            message = f"Couldn't change start at sign-in: {e.strerror or e}"
+            if self.setup.isVisible():
+                self.setup.show_error(message)
+            else:
+                set_color(self.footer, TONES["warn"])  # stays until the next update
+                self.footer.setText(message)
+        self.at_sign_in.setChecked(self.startup.enabled())
 
     def _forget(self) -> None:
         self.client.cancel()
@@ -996,7 +1083,8 @@ def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName(APP)
     app.setDesktopFileName(APP)  # becomes the window class on Linux
-    widget = Widget(KeyStore(), TornClient(), QSettings(APP, APP), demo="--demo" in sys.argv)
+    demo = "--demo" in sys.argv
+    widget = Widget(KeyStore(), TornClient(), QSettings(APP, APP), demo, None if demo else Startup())
     # Qt's loop hides Ctrl+C; Python sees it when the one-second timer next fires.
     signal.signal(signal.SIGINT, lambda *_: widget.close())
     widget.start()

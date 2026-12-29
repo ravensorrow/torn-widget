@@ -73,9 +73,19 @@ connecting to see which. It is only ever sent to `api.torn.com`.
 
 ## Using it
 
-Drag it anywhere. The ⋯ menu (or right-click) has Keep on top, Change/Forget API key, and Quit.
+Drag it anywhere. The ⋯ menu (or right-click) has Keep on top, Start at sign-in, Change/Forget API key,
+and Quit.
 Ctrl+C in the terminal that started it also quits.
 On Wayland, the compositor controls "keep on top" and window position, so use its own pin or rule.
+
+**Start at sign-in** is off until you turn it on, and only affects your own account. If you move the
+folder, turn it off and on again from the new place. It adds:
+
+- Windows: a `torn-widget` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. If you
+  disable it in Task Manager, enable it again there; the menu can't see that setting.
+- macOS: `~/Library/LaunchAgents/torn-widget.plist` (not tested on a Mac yet).
+- Linux: `~/.config/autostart/torn-widget.desktop` (not tested at a real sign-in yet). Your desktop has to
+  support XDG autostart. Plain Hyprland doesn't, but Omarchy starts it through uwsm, which should.
 
 ## Races
 
